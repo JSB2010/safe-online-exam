@@ -11,7 +11,7 @@ describe("reviewed minimatch security override", () => {
   it("resolves the patched matcher through each lint consumer", () => {
     for (const consumer of ["eslint", "@eslint/config-array", "@typescript-eslint/typescript-estree"]) {
       const consumerRequire = createRequire(require.resolve(consumer));
-      expect(consumerRequire("minimatch/package.json").version).toBe("11.0.5");
+      expect(consumerRequire("minimatch/package.json").version).toBe("11.0.11");
       const { minimatch, Minimatch } = consumerRequire("minimatch");
       // The consumers use the function, match(), partial matching and pattern.
       // They do not use makeRe or AST, which were removed in minimatch 11.
