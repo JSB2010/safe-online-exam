@@ -1,6 +1,6 @@
 # Development matcher security review
 
-The exact `minimatch@10.2.6` override selects `11.0.5` for the development lint
+The exact `minimatch@10.2.6` override selects `11.0.11` for the development lint
 stack. It does not migrate application dependencies or change production
 behavior. Remove the override when all lint consumers accept a fixed release
 natively, after rerunning the compatibility tests and dependency gates.
@@ -25,6 +25,8 @@ and omitted from the production install. This addresses a development
 supply-chain advisory, not a confirmed production exploit.
 
 ## Why this version and override
+
+The development lockfile and override now use `11.0.11`. The earlier review of `11.0.5` below records the compatibility rationale for the original 11.x pin.
 
 ESLint 10's current constraints exclude minimatch 11. Downgrading ESLint or
 `@eslint/js` to satisfy an automated security solver is not an appropriate
