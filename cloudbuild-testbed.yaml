@@ -7,19 +7,19 @@ substitutions:
   _LTI_COURSE_NAVIGATION_VISIBLE_TO_STUDENTS: "false"
 
 steps:
-  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:51122c800c5833e12c00343c3671e5002d6941c2849faf8e90ae8f6df218c307"
+  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:537600bbb554f272df2d6aa4dba0126bcfafb5d6a4910af396cabe7fe773f506"
     entrypoint: "/workspace/scripts/validate-school-testbed-target.sh"
     args: ["$PROJECT_ID"]
 
-  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:51122c800c5833e12c00343c3671e5002d6941c2849faf8e90ae8f6df218c307"
+  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:537600bbb554f272df2d6aa4dba0126bcfafb5d6a4910af396cabe7fe773f506"
     entrypoint: "/workspace/scripts/validate-oauth-encryption-rollout.sh"
     args: ["$PROJECT_ID", "school-canvas-seb", "us-central1", "enforce"]
 
-  - name: "gcr.io/cloud-builders/docker:latest@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d"
+  - name: "gcr.io/cloud-builders/docker:latest@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6"
     args: ["pull", "us-central1-docker.pkg.dev/$PROJECT_ID/canvas-seb-repo/school-canvas-seb:cache"]
     allowFailure: true
 
-  - name: "gcr.io/cloud-builders/docker:latest@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d"
+  - name: "gcr.io/cloud-builders/docker:latest@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6"
     env: ["DOCKER_BUILDKIT=1"]
     args:
       - "build"
@@ -39,23 +39,23 @@ steps:
       - "us-central1-docker.pkg.dev/$PROJECT_ID/canvas-seb-repo/school-canvas-seb:cache"
       - "."
 
-  - name: "gcr.io/cloud-builders/docker:latest@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d"
+  - name: "gcr.io/cloud-builders/docker:latest@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6"
     entrypoint: "/workspace/scripts/cloud-build-postgres-integration.sh"
 
-  - name: "gcr.io/cloud-builders/docker:latest@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d"
+  - name: "gcr.io/cloud-builders/docker:latest@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6"
     entrypoint: "/workspace/scripts/push-image-capture-digest.sh"
     args:
       - "us-central1-docker.pkg.dev/$PROJECT_ID/canvas-seb-repo/school-canvas-seb:$BUILD_ID"
       - "/workspace/school-canvas-testbed.digest"
 
-  - name: "gcr.io/cloud-builders/docker:latest@sha256:4af50b51722e82fc3455448de14935a8d9086d4df84260c51cc9ff98f3b4f72d"
+  - name: "gcr.io/cloud-builders/docker:latest@sha256:437b6f5371dbf48293e0c5188fb2fe2a3ac2413359b643dcff6d24c099dc7dc6"
     args: ["push", "us-central1-docker.pkg.dev/$PROJECT_ID/canvas-seb-repo/school-canvas-seb:cache"]
 
-  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:51122c800c5833e12c00343c3671e5002d6941c2849faf8e90ae8f6df218c307"
+  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:537600bbb554f272df2d6aa4dba0126bcfafb5d6a4910af396cabe7fe773f506"
     entrypoint: "/workspace/scripts/create-school-testbed-backup.sh"
     args: ["$PROJECT_ID", "${_CREATE_BACKUP}"]
 
-  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:51122c800c5833e12c00343c3671e5002d6941c2849faf8e90ae8f6df218c307"
+  - name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:stable@sha256:537600bbb554f272df2d6aa4dba0126bcfafb5d6a4910af396cabe7fe773f506"
     entrypoint: "/workspace/scripts/deploy-school-testbed-runtime.sh"
     args:
       - "$PROJECT_ID"
