@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-GH_CLI_VERSION="2.107.0"
-GH_CLI_SHA256="3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270"
+GH_CLI_VERSION="2.108.0"
+GH_CLI_SHA256="09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e"
 
 if [[ $# -ne 5 ]]; then
   echo "usage: $0 IMAGE REPOSITORY SIGNER_WORKFLOW SOURCE_DIGEST RELEASE_TAG" >&2
