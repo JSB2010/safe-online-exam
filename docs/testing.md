@@ -102,13 +102,20 @@ read-only job checks lockfile policy, npm signatures, advisories,
 same-major package drift, the npm/Trivy/GitHub CLI tool pins, the Dockerfile
 frontend, and every digest-pinned image hidden in Docker, Compose, and Cloud
 Build configuration. It opens or refreshes one maintenance issue; it never
-changes source, a lockfile, an image pin, or a release. It also scans the
-published `latest` image both for all high/critical findings and for fixable
-findings that should fail the workflow. The issue closes only after both monitors
-complete successfully, the full high/critical scan is clean, and its dependency
-report is available. Unfixed findings and failed, cancelled, skipped, or missing
-results keep the issue open. Its report includes both monitor outcomes and the
-workflow-run link; passing source checks does not replace the published image.
+changes source, a lockfile, an image pin, or a release. It scans the published
+`latest` image for all high/critical findings, including findings without a fix.
+A successful weekly run means the monitors and reporting completed, not that
+the software is vulnerability-free. Valid npm advisory and image reports
+separately record their findings, available fixes, and result status in the
+workflow summary and maintenance issue. Findings or actionable drift keep the
+issue open without failing the monitoring run. Failed dependency policy,
+signature verification, scanner execution, malformed/missing results, or
+failed issue reporting still fail the run. The issue only closes after both
+monitors succeed, both reports are available, and there is no actionable drift
+or high/critical finding. The release workflow still rejects fixable
+high/critical findings in the staged image, and PR integrity and advisory
+gates remain unchanged. Passing source checks does not replace the published
+image.
 See GitHub's
 [supported ecosystems](https://docs.github.com/en/code-security/reference/supply-chain-security/supported-ecosystems-and-repositories).
 

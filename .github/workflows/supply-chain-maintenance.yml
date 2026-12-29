@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       status: ${{ steps.monitor.outputs.status }}
+      advisory-status: ${{ steps.monitor.outputs.advisory-status }}
     steps:
       - name: Check out source without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,15 +62,21 @@ jobs:
           fi
           npm audit signatures >signatures.log 2>&1
           signature_status=$?
-          npm audit --omit=dev --audit-level=high >advisories.log 2>&1
-          advisory_status=$?
+          npm audit --omit=dev --audit-level=high --json >advisories.json 2>advisories.log
+          advisory_exit=$?
+          advisory_status="$(node scripts/report-supply-chain-findings.mjs npm advisories.json npm-findings.md "$advisory_exit")"
+          if [[ "$?" -ne 0 || ! "$advisory_status" =~ ^(clean|findings)$ || ! -s npm-findings.md ]]; then
+            advisory_status=error
+            printf '## Production npm advisories\n\nAudit execution failed or returned an invalid report. See the retained logs.\n' >npm-findings.md
+          fi
 
           # npm outdated omits missing development packages; materialize the
           # script-disabled tree and verify it before checking direct pin drift.
           GITHUB_RELEASE_TOKEN="$release_token" node scripts/check-supply-chain-pins.mjs --report supply-chain-report.md >pin-monitor.log 2>&1
           pin_status=$?
           unset release_token
-          if [[ ! -f supply-chain-report.md ]]; then
+          if [[ ! -s supply-chain-report.md ]]; then
+            pin_status=1
             printf '# Weekly supply-chain maintenance\n\nThe immutable-pin monitor failed before it could render its report.\n' \
               >supply-chain-report.md
           fi
@@ -82,7 +89,7 @@ jobs:
           elif [[ "$pin_status" -ne 0 ]]; then
             monitor_result=error
           fi
-          if [[ "$policy_status" -ne 0 || "$install_status" -ne 0 || "$signature_status" -ne 0 || "$advisory_status" -ne 0 ]]; then
+          if [[ "$policy_status" -ne 0 || "$install_status" -ne 0 || "$signature_status" -ne 0 || "$advisory_status" == "error" ]]; then
             monitor_result=error
           fi
 
@@ -93,12 +100,14 @@ jobs:
             printf -- '- Dependency policy: `%s`\n' "$([[ "$policy_status" -eq 0 ]] && echo passed || echo failed)"
             printf -- '- Script-disabled install: `%s`\n' "$([[ "$install_status" -eq 0 ]] && echo passed || echo failed)"
             printf -- '- Registry signatures and provenance: `%s`\n' "$([[ "$signature_status" -eq 0 ]] && echo passed || echo failed)"
-            printf -- '- Production advisory audit: `%s`\n' "$([[ "$advisory_status" -eq 0 ]] && echo passed || echo failed)"
+            printf -- '- Production advisory audit: `%s`\n' "$advisory_status"
             echo
             echo "Logs are retained in the workflow artifact and are not copied into the issue body."
           } >>supply-chain-report.md
 
-          printf 'status=%s\n' "$monitor_result" >>"$GITHUB_OUTPUT"
+          printf '\n' >>supply-chain-report.md
+          cat npm-findings.md >>supply-chain-report.md
+          printf 'status=%s\nadvisory-status=%s\n' "$monitor_result" "$advisory_status" >>"$GITHUB_OUTPUT"
 
       - name: Upload the maintenance report and command logs
         if: always()
@@ -111,6 +120,7 @@ jobs:
             dependency-policy.log
             signatures.log
             advisories.log
+            advisories.json
           if-no-files-found: error
           retention-days: 30
 
@@ -123,31 +133,48 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      findings-result: ${{ steps.findings.outcome }}
+      findings-status: ${{ steps.findings.outputs.status }}
     steps:
-      - name: Report every high or critical finding
-        id: findings
-        continue-on-error: true
+      - name: Check out report parser without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: monitor-source
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Scan every high or critical finding
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
           image-ref: ghcr.io/jsb2010/safe-online-exam:latest
-          format: table
-          exit-code: "1"
+          format: json
+          output: image-scan.json
+          exit-code: "0"
           ignore-unfixed: false
           vuln-type: os,library
           severity: HIGH,CRITICAL
 
-      - name: Reject fixable high or critical findings
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - name: Record validated findings separately from scanner execution
+        id: findings
+        shell: bash
+        run: |
+          set -euo pipefail
+          status="$(node monitor-source/scripts/report-supply-chain-findings.mjs image image-scan.json image-findings.md ghcr.io/jsb2010/safe-online-exam:latest)"
+          printf 'status=%s\n' "$status" >>"$GITHUB_OUTPUT"
+
+      - name: Upload the sanitized image report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          version: v0.77.0
-          image-ref: ghcr.io/jsb2010/safe-online-exam:latest
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: HIGH,CRITICAL
+          name: supply-chain-image-findings
+          path: image-findings.md
+          if-no-files-found: error
+          retention-days: 30
 
   maintenance-issue:
     name: Maintain the supply-chain drift issue
@@ -160,10 +187,20 @@ jobs:
       issues: write
     steps:
       - name: Download the read-only monitor report
+        id: dependency-report
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: supply-chain-maintenance
+          digest-mismatch: error
+
+      - name: Download the sanitized image report
+        id: image-report
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: supply-chain-image-findings
+          digest-mismatch: error
 
       - name: Open, update, or close the maintenance issue
         env:
@@ -171,26 +208,57 @@ jobs:
           MONITOR_STATUS: ${{ needs.audit.outputs.status }}
           AUDIT_RESULT: ${{ needs.audit.result }}
           IMAGE_SCAN_RESULT: ${{ needs.image-scan.result }}
-          IMAGE_SCAN_FINDINGS_RESULT: ${{ needs.image-scan.outputs.findings-result }}
+          IMAGE_FINDINGS_STATUS: ${{ needs.image-scan.outputs.findings-status }}
+          ADVISORY_STATUS: ${{ needs.audit.outputs.advisory-status }}
+          DEPENDENCY_DOWNLOAD_OUTCOME: ${{ steps.dependency-report.outcome }}
+          IMAGE_DOWNLOAD_OUTCOME: ${{ steps.image-report.outcome }}
         shell: bash
         run: |
           set -euo pipefail
           report_available=true
-          if [[ ! -s supply-chain-report.md ]]; then
+          if [[ "${DEPENDENCY_DOWNLOAD_OUTCOME:-}" != "success" || ! -s supply-chain-report.md ]]; then
             report_available=false
+            # A digest mismatch can leave extracted files behind. Never use them.
+            rm -f supply-chain-report.md
             printf '# Weekly supply-chain maintenance\n\nThe dependency monitor report is unavailable. Check the workflow run before closing this issue.\n' \
               >supply-chain-report.md
           fi
+          image_report_available=true
+          if [[ "${IMAGE_DOWNLOAD_OUTCOME:-}" != "success" || ! -s image-findings.md ]]; then
+            image_report_available=false
+            rm -f image-findings.md
+            printf '## Published-image scan findings\n\nThe image report is unavailable. Check the scan execution and logs.\n' >image-findings.md
+          fi
+          printf '\n' >>supply-chain-report.md
+          cat image-findings.md >>supply-chain-report.md
           {
             echo
             echo "## Workflow results"
             echo
             printf -- '- Dependency audit job: `%s`\n' "${AUDIT_RESULT:-unknown}"
             printf -- '- Published image scan job: `%s`\n' "${IMAGE_SCAN_RESULT:-unknown}"
-            printf -- '- All HIGH/CRITICAL findings check: `%s`\n' "${IMAGE_SCAN_FINDINGS_RESULT:-unknown}"
+            printf -- '- Dependency report download: `%s`\n' "${DEPENDENCY_DOWNLOAD_OUTCOME:-unknown}"
+            printf -- '- Image report download: `%s`\n' "${IMAGE_DOWNLOAD_OUTCOME:-unknown}"
+            printf -- '- Production npm advisory status: `%s`\n' "${ADVISORY_STATUS:-unknown}"
+            printf -- '- Published-image HIGH/CRITICAL findings: `%s`\n' "${IMAGE_FINDINGS_STATUS:-unknown}"
+            printf '\nA successful monitoring run means checks and reporting completed, not that the software is vulnerability-free. Release security gates remain unchanged.\n'
             printf '\n[Workflow run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-            printf '\nOnly close after both monitors complete successfully and the published image has no HIGH/CRITICAL findings. Source updates do not replace the published image.\n'
+            printf '\nOnly close after both monitors complete successfully, with no actionable drift or high/critical findings. Source updates do not replace the published image.\n'
           } >>supply-chain-report.md
+
+          report_path=supply-chain-report.md
+          if [[ "$(wc -c < "$report_path")" -gt 55000 ]]; then
+            {
+              printf '# Weekly supply-chain maintenance (abbreviated)\n\n'
+              printf 'Dependency monitor: %s; npm advisories: %s; image scan: %s; image findings: %s.\n\n' \
+                "${MONITOR_STATUS:-unknown}" "${ADVISORY_STATUS:-unknown}" "${IMAGE_SCAN_RESULT:-unknown}" "${IMAGE_FINDINGS_STATUS:-unknown}"
+              printf 'See the complete dependency and image artifacts in [this workflow run](%s/%s/actions/runs/%s).\n\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+              LC_ALL=C awk 'length($0) + size + 1 > 52000 { exit } { print; size += length($0) + 1 }' "$report_path"
+            } >issue-report.md
+            report_path=issue-report.md
+          fi
+          cat "$report_path" >>"$GITHUB_STEP_SUMMARY"
 
           title="Weekly supply-chain maintenance"
           issue_number="$(
@@ -202,18 +270,31 @@ jobs:
           if [[ "${MONITOR_STATUS:-}" == "clean" \
             && "${AUDIT_RESULT:-}" == "success" \
             && "${IMAGE_SCAN_RESULT:-}" == "success" \
-            && "${IMAGE_SCAN_FINDINGS_RESULT:-}" == "success" \
-            && "$report_available" == "true" ]]; then
+            && "${ADVISORY_STATUS:-}" == "clean" \
+            && "${IMAGE_FINDINGS_STATUS:-}" == "clean" \
+            && "$report_available" == "true" \
+            && "$image_report_available" == "true" ]]; then
             if [[ -n "$issue_number" ]]; then
               gh issue comment "$issue_number" --repo "$GITHUB_REPOSITORY" \
-                --body "Both monitors completed successfully with no actionable drift or HIGH/CRITICAL published-image findings. Closing this maintenance issue."
+                --body "Both monitors completed successfully with no actionable drift or high/critical findings. Closing this maintenance issue."
               gh issue close "$issue_number" --repo "$GITHUB_REPOSITORY" --reason completed
             fi
             exit 0
           fi
 
           if [[ -n "$issue_number" ]]; then
-            gh issue edit "$issue_number" --repo "$GITHUB_REPOSITORY" --body-file supply-chain-report.md
+            gh issue edit "$issue_number" --repo "$GITHUB_REPOSITORY" --body-file "$report_path"
           else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file supply-chain-report.md
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$report_path"
+          fi
+
+          # Missing artifacts or incomplete statuses are operational failures,
+          # even if GitHub reported the upstream jobs as successful.
+          # The issue has been opened/updated before failing closed.
+          if [[ "$report_available" != "true" || "$image_report_available" != "true" \
+            || ! "${MONITOR_STATUS:-}" =~ ^(clean|drift)$ \
+            || ! "${ADVISORY_STATUS:-}" =~ ^(clean|findings)$ \
+            || ! "${IMAGE_FINDINGS_STATUS:-}" =~ ^(clean|findings)$ \
+            || "${AUDIT_RESULT:-}" != "success" || "${IMAGE_SCAN_RESULT:-}" != "success" ]]; then
+            exit 1
           fi

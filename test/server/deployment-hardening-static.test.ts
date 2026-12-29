@@ -471,7 +471,10 @@ describe("deployment hardening artifacts", () => {
     expect(workflow).toContain("persist-credentials: false");
     expect(workflow).toContain("ghcr.io/jsb2010/safe-online-exam:latest");
     expect(workflow).toContain("ignore-unfixed: false");
-    expect(workflow).toContain("ignore-unfixed: true");
+    expect(workflow).toContain("format: json");
+    expect(workflow).toContain('exit-code: "0"');
+    expect(workflow).not.toContain("ignore-unfixed: true");
+    expect(source(".github/workflows/publish-release-image.yml")).toContain("ignore-unfixed: true");
     expect(monitor).toContain('"imagetools", "inspect"');
     expect(monitor).toContain("npm outdated");
     expect(monitor).toContain("Dockerfile frontend must be pinned");
