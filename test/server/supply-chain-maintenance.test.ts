@@ -70,6 +70,8 @@ function maintainSupplyChainIssue(
   options: {
     reportAvailable?: boolean;
     imageReportAvailable?: boolean;
+    dependencyDownloadOutcome?: string;
+    imageDownloadOutcome?: string;
     advisoryStatus?: string;
     issueNumber?: string;
     ghFailure?: boolean;
@@ -119,6 +121,8 @@ if (process.env.GH_TEST_FAILURE === "1" && args[1] !== "list") process.exit(1);
       IMAGE_SCAN_RESULT: imageScanResult,
       IMAGE_FINDINGS_STATUS: findingsStatus,
       ADVISORY_STATUS: options.advisoryStatus ?? "clean",
+      DEPENDENCY_DOWNLOAD_OUTCOME: options.dependencyDownloadOutcome ?? "success",
+      IMAGE_DOWNLOAD_OUTCOME: options.imageDownloadOutcome ?? "success",
       GITHUB_SERVER_URL: "https://github.com",
       GITHUB_REPOSITORY: "JSB2010/safe-online-exam",
       GITHUB_RUN_ID: "42"
@@ -956,6 +960,24 @@ describe("supply-chain maintenance issue lifecycle", () => {
     }
   );
 
+  it.each([
+    [{ dependencyDownloadOutcome: "failure" }, "Pin report."],
+    [{ imageDownloadOutcome: "failure" }, "Scan report."],
+    [{ dependencyDownloadOutcome: "skipped" }, "Pin report."],
+    [{ imageDownloadOutcome: "" }, "Scan report."]
+  ] as const)(
+    "fails closed when download integrity fails even if extraction left a nonempty file",
+    (options, untrustedReport) => {
+      const { result, calls, summary } = maintainSupplyChainIssue("clean", "success", "success", "clean", options);
+      expect(result.status).toBe(1);
+      expect(calls.some((call) => call.args[1] === "close")).toBe(false);
+      const update = calls.find((call) => call.args[1] === "edit");
+      expect(update?.body).toContain("report is unavailable");
+      expect(update?.body).not.toContain(untrustedReport);
+      expect(summary).not.toContain(untrustedReport);
+    }
+  );
+
   it("creates an issue for findings and fails if GitHub cannot record it", () => {
     const options = { issueNumber: "" };
     const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "findings", options);
@@ -985,6 +1007,9 @@ describe("supply-chain maintenance issue lifecycle", () => {
     expect(issueJob).toContain("if: always()");
     expect(issueJob).toContain("IMAGE_SCAN_RESULT: ${{ needs.image-scan.result }}");
     expect(issueJob).toContain("IMAGE_FINDINGS_STATUS: ${{ needs.image-scan.outputs.findings-status }}");
+    expect(issueJob).toContain("DEPENDENCY_DOWNLOAD_OUTCOME: ${{ steps.dependency-report.outcome }}");
+    expect(issueJob).toContain("IMAGE_DOWNLOAD_OUTCOME: ${{ steps.image-report.outcome }}");
+    expect(issueJob.match(/digest-mismatch: error/gu)).toHaveLength(2);
     expect(imageJob).toContain("findings-status: ${{ steps.findings.outputs.status }}");
     expect(imageJob).toContain("format: json");
     expect(imageJob).toContain('exit-code: "0"');

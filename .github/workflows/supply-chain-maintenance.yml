@@ -187,16 +187,20 @@ jobs:
       issues: write
     steps:
       - name: Download the read-only monitor report
+        id: dependency-report
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: supply-chain-maintenance
+          digest-mismatch: error
 
       - name: Download the sanitized image report
+        id: image-report
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: supply-chain-image-findings
+          digest-mismatch: error
 
       - name: Open, update, or close the maintenance issue
         env:
@@ -206,18 +210,23 @@ jobs:
           IMAGE_SCAN_RESULT: ${{ needs.image-scan.result }}
           IMAGE_FINDINGS_STATUS: ${{ needs.image-scan.outputs.findings-status }}
           ADVISORY_STATUS: ${{ needs.audit.outputs.advisory-status }}
+          DEPENDENCY_DOWNLOAD_OUTCOME: ${{ steps.dependency-report.outcome }}
+          IMAGE_DOWNLOAD_OUTCOME: ${{ steps.image-report.outcome }}
         shell: bash
         run: |
           set -euo pipefail
           report_available=true
-          if [[ ! -s supply-chain-report.md ]]; then
+          if [[ "${DEPENDENCY_DOWNLOAD_OUTCOME:-}" != "success" || ! -s supply-chain-report.md ]]; then
             report_available=false
+            # A digest mismatch can leave extracted files behind. Never use them.
+            rm -f supply-chain-report.md
             printf '# Weekly supply-chain maintenance\n\nThe dependency monitor report is unavailable. Check the workflow run before closing this issue.\n' \
               >supply-chain-report.md
           fi
           image_report_available=true
-          if [[ ! -s image-findings.md ]]; then
+          if [[ "${IMAGE_DOWNLOAD_OUTCOME:-}" != "success" || ! -s image-findings.md ]]; then
             image_report_available=false
+            rm -f image-findings.md
             printf '## Published-image scan findings\n\nThe image report is unavailable. Check the scan execution and logs.\n' >image-findings.md
           fi
           printf '\n' >>supply-chain-report.md
@@ -228,6 +237,8 @@ jobs:
             echo
             printf -- '- Dependency audit job: `%s`\n' "${AUDIT_RESULT:-unknown}"
             printf -- '- Published image scan job: `%s`\n' "${IMAGE_SCAN_RESULT:-unknown}"
+            printf -- '- Dependency report download: `%s`\n' "${DEPENDENCY_DOWNLOAD_OUTCOME:-unknown}"
+            printf -- '- Image report download: `%s`\n' "${IMAGE_DOWNLOAD_OUTCOME:-unknown}"
             printf -- '- Production npm advisory status: `%s`\n' "${ADVISORY_STATUS:-unknown}"
             printf -- '- Published-image HIGH/CRITICAL findings: `%s`\n' "${IMAGE_FINDINGS_STATUS:-unknown}"
             printf '\nA successful monitoring run means checks and reporting completed, not that the software is vulnerability-free. Release security gates remain unchanged.\n'
