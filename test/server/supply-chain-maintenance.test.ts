@@ -66,8 +66,14 @@ function maintainSupplyChainIssue(
   monitorStatus: string,
   auditResult: string,
   imageScanResult: string,
-  findingsResult: string,
-  options: { reportAvailable?: boolean; issueNumber?: string } = {}
+  findingsStatus: string,
+  options: {
+    reportAvailable?: boolean;
+    imageReportAvailable?: boolean;
+    advisoryStatus?: string;
+    issueNumber?: string;
+    ghFailure?: boolean;
+  } = {}
 ) {
   const directory = temporaryDirectory("safe-online-exam-maintenance-issue-");
   const fakeBin = join(directory, "bin");
@@ -75,6 +81,9 @@ function maintainSupplyChainIssue(
   mkdirSync(fakeBin);
   if (options.reportAvailable !== false) {
     writeFileSync(join(directory, "supply-chain-report.md"), "# Weekly supply-chain maintenance\n\nPin report.\n");
+  }
+  if (options.imageReportAvailable !== false) {
+    writeFileSync(join(directory, "image-findings.md"), "## Published-image scan findings\n\nScan report.\n");
   }
   writeExecutable(
     join(fakeBin, "gh"),
@@ -86,6 +95,7 @@ const bodyIndex = args.indexOf("--body-file");
 const body = bodyIndex < 0 ? "" : readFileSync(args[bodyIndex + 1], "utf8");
 appendFileSync(process.env.GH_TEST_LOG, JSON.stringify({ args, body }) + "\\n");
 if (args[1] === "list") process.stdout.write(process.env.GH_TEST_ISSUE_NUMBER + "\\n");
+if (process.env.GH_TEST_FAILURE === "1" && args[1] !== "list") process.exit(1);
 `
   );
   const workflow = readFileSync(join(ROOT, ".github/workflows/supply-chain-maintenance.yml"), "utf8");
@@ -102,10 +112,13 @@ if (args[1] === "list") process.stdout.write(process.env.GH_TEST_ISSUE_NUMBER + 
       GH_TOKEN: "test-only-token",
       GH_TEST_LOG: log,
       GH_TEST_ISSUE_NUMBER: options.issueNumber ?? "123",
+      GH_TEST_FAILURE: options.ghFailure ? "1" : "0",
+      GITHUB_STEP_SUMMARY: join(directory, "summary.md"),
       MONITOR_STATUS: monitorStatus,
       AUDIT_RESULT: auditResult,
       IMAGE_SCAN_RESULT: imageScanResult,
-      IMAGE_SCAN_FINDINGS_RESULT: findingsResult,
+      IMAGE_FINDINGS_STATUS: findingsStatus,
+      ADVISORY_STATUS: options.advisoryStatus ?? "clean",
       GITHUB_SERVER_URL: "https://github.com",
       GITHUB_REPOSITORY: "JSB2010/safe-online-exam",
       GITHUB_RUN_ID: "42"
@@ -115,7 +128,7 @@ if (args[1] === "list") process.stdout.write(process.env.GH_TEST_ISSUE_NUMBER + 
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as MaintenanceIssueCall);
-  return { result, calls };
+  return { result, calls, summary: readFileSync(join(directory, "summary.md"), "utf8") };
 }
 
 afterEach(() => {
@@ -606,77 +619,380 @@ exit 99
   });
 });
 
-describe("supply-chain maintenance issue lifecycle", () => {
-  it("closes an existing issue only after clean pins and a complete clean image scan", () => {
-    const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "success");
+describe("supply-chain findings parser", () => {
+  const image = "ghcr.io/jsb2010/safe-online-exam:latest";
+  const imageReport = (results?: unknown) => ({
+    SchemaVersion: 2,
+    ArtifactName: image,
+    ArtifactType: "container_image",
+    Metadata: { ImageID: DIGEST_A },
+    ...(results === undefined ? {} : { Results: results })
+  });
+  const finding = (id: string, severity: string, fix?: string) => ({
+    VulnerabilityID: id,
+    PkgName: "sample-package",
+    Severity: severity,
+    InstalledVersion: "1.0.0",
+    ...(fix === undefined ? {} : { FixedVersion: fix })
+  });
+  const npmReport = (severity?: "low" | "high" | "critical") => ({
+    auditReportVersion: 2,
+    vulnerabilities: severity
+      ? {
+          "sample-package": {
+            severity,
+            range: "<2.0.0",
+            via: [{ source: 42, url: "https://github.com/advisories/GHSA-abcd-efgh-ijkl" }],
+            fixAvailable: { name: "sample-package", version: "2.0.0", isSemVerMajor: true }
+          }
+        }
+      : {},
+    metadata: {
+      vulnerabilities: {
+        info: 0,
+        low: severity === "low" ? 1 : 0,
+        moderate: 0,
+        high: severity === "high" ? 1 : 0,
+        critical: severity === "critical" ? 1 : 0,
+        total: severity ? 1 : 0
+      }
+    }
+  });
+  function parseReport(mode: string, input: unknown, context: string, raw = false) {
+    const directory = temporaryDirectory("safe-online-exam-findings-");
+    const json = join(directory, "report.json");
+    const report = join(directory, "report.md");
+    if (input !== undefined) writeFileSync(json, raw ? String(input) : JSON.stringify(input));
+    const result = spawnSync(
+      process.execPath,
+      ["scripts/report-supply-chain-findings.mjs", mode, json, report, context],
+      { cwd: ROOT, encoding: "utf8" }
+    );
+    let body = "";
+    if (result.status === 0) body = readFileSync(report, "utf8");
+    return { result, body };
+  }
 
+  it("reports a real clean image even when Trivy omits its empty Results field", () => {
+    const { result, body } = parseReport("image", imageReport(), image);
     expect(result.status).toBe(0);
-    expect(calls.filter((call) => call.args[1] === "close")).toHaveLength(1);
-    expect(calls.find((call) => call.args[1] === "close")?.args).toContain("123");
-    expect(calls.some((call) => call.args[1] === "edit" || call.args[1] === "create")).toBe(false);
+    expect(result.stdout.trim()).toBe("clean");
+    expect(body).toContain("0 high, 0 critical");
+  });
+
+  it("reports all high/critical findings, distinguishes fixes, and never copies secret matches", () => {
+    const { result, body } = parseReport(
+      "image",
+      imageReport([
+        {
+          Target: "test|target <@example>",
+          Vulnerabilities: [finding("CVE-2026-0001", "HIGH", "1.0.1"), finding("CVE-2026-0002", "CRITICAL")],
+          Secrets: [{ Severity: "HIGH", Match: "secret-value-never-copy", Code: { Lines: ["sensitive-source"] } }]
+        }
+      ]),
+      image
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("findings");
+    expect(body).toContain("1 high, 1 critical");
+    expect(body).toContain("1 with a fix listed, 1 without a fix listed");
+    expect(body).toContain("CVE-2026-0001");
+    expect(body).toContain("1.0.1");
+    expect(body).toContain("No fix listed");
+    expect(body).toContain("High/critical secret findings: 1");
+    expect(body).not.toContain("secret-value-never-copy");
+    expect(body).not.toContain("sensitive-source");
+    expect(body).not.toContain("<@example>");
   });
 
   it.each([
-    ["clean", "success", "failure", "failure"],
-    ["clean", "success", "success", "failure"],
-    ["clean", "success", "cancelled", ""],
-    ["clean", "success", "skipped", ""],
-    ["clean", "success", "success", ""],
-    ["clean", "success", "success", "skipped"],
-    ["clean", "failure", "success", "success"],
-    ["", "failure", "success", "success"],
-    ["clean", "cancelled", "success", "success"],
-    ["clean", "skipped", "success", "success"],
-    ["drift", "success", "success", "success"],
-    ["error", "failure", "success", "success"]
-  ])("keeps the issue open for audit %s/%s and image %s/%s", (monitor, audit, image, findings) => {
-    const { result, calls } = maintainSupplyChainIssue(monitor, audit, image, findings);
+    undefined,
+    {},
+    imageReport(null),
+    imageReport([{ Target: "test", Vulnerabilities: {} }]),
+    imageReport([{ Target: "test", Vulnerabilities: [{ PkgName: "missing-id" }] }]),
+    { ...imageReport(), Metadata: undefined },
+    { ...imageReport(), ArtifactName: "unrelated-image" },
+    imageReport([{ Target: "other", Misconfigurations: [{ Severity: "CRITICAL" }] }])
+  ])("fails closed on a missing, invalid or unrelated Trivy report", (report) => {
+    expect(parseReport("image", report, image).result.status).toBe(1);
+  });
 
+  it("treats a completed npm audit with high or critical findings as a successful report", () => {
+    for (const severity of ["high", "critical"] as const) {
+      const { result, body } = parseReport("npm", npmReport(severity), "1");
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe("findings");
+      expect(body).toContain("sample-package");
+      expect(body).toContain("2.0.0 (major)");
+      expect(body).toContain("GHSA-abcd-efgh-ijkl");
+    }
+  });
+
+  it("reports lower-severity npm findings as informational without changing the high threshold", () => {
+    const { result, body } = parseReport("npm", npmReport("low"), "0");
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("clean");
+    expect(body).toContain("1 low");
+    expect(body).toContain("sample-package");
+  });
+
+  it.each([
+    [undefined, "1"],
+    [{ error: { code: "E503" } }, "1"],
+    [npmReport(), "1"],
+    [npmReport("high"), "0"],
+    [npmReport("high"), "2"],
+    [{ ...npmReport("high"), vulnerabilities: {} }, "1"]
+  ])("fails closed for npm transport, malformed, or inconsistent reports", (report, status) => {
+    expect(parseReport("npm", report, status as string).result.status).toBe(1);
+  });
+
+  it("keeps an unfixed-only high finding actionable even though scanning succeeded", () => {
+    const { result, body } = parseReport(
+      "image",
+      imageReport([
+        {
+          Target: "test",
+          Vulnerabilities: [finding("CVE-2026-0002", "HIGH")]
+        }
+      ]),
+      image
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("findings");
+    expect(body).toContain("0 with a fix listed, 1 without a fix listed");
+    expect(body).toContain("CVE-2026-0002");
+    expect(
+      maintainSupplyChainIssue("clean", "success", "success", result.stdout.trim()).calls.some(
+        (call) => call.args[1] === "close"
+      )
+    ).toBe(false);
+  });
+
+  it("does not mistake invalid JSON for an empty report", () => {
+    expect(parseReport("image", "{not-json", image, true).result.status).toBe(1);
+    expect(parseReport("npm", "", "1", true).result.status).toBe(1);
+  });
+});
+
+describe("weekly npm monitor execution", () => {
+  function runMonitor(
+    options: {
+      npmExit?: number;
+      high?: boolean;
+      auditError?: boolean;
+      policyExit?: number;
+      signatureExit?: number;
+      pinExit?: number;
+      pinReportMissing?: boolean;
+    } = {}
+  ) {
+    const directory = temporaryDirectory("safe-online-exam-npm-monitor-");
+    const fakeBin = join(directory, "bin");
+    mkdirSync(fakeBin);
+    mkdirSync(join(directory, "scripts"));
+    writeFileSync(
+      join(directory, "scripts", "report-supply-chain-findings.mjs"),
+      readFileSync(join(ROOT, "scripts/report-supply-chain-findings.mjs"), "utf8")
+    );
+    writeFileSync(
+      join(directory, "audit.json"),
+      JSON.stringify(
+        options.auditError
+          ? { error: { code: "E503" } }
+          : {
+              auditReportVersion: 2,
+              vulnerabilities: options.high
+                ? { sample: { severity: "high", range: "*", via: ["other"], fixAvailable: false } }
+                : {},
+              metadata: {
+                vulnerabilities: {
+                  info: 0,
+                  low: 0,
+                  moderate: 0,
+                  high: options.high ? 1 : 0,
+                  critical: 0,
+                  total: options.high ? 1 : 0
+                }
+              }
+            }
+      )
+    );
+    writeExecutable(
+      join(fakeBin, "npm"),
+      `#!/usr/bin/env bash
+set -eu
+[[ -z "\${GITHUB_RELEASE_TOKEN:-}" ]] || exit 99
+case "$1 $2" in
+  "run verify:dependency-policy") exit "${options.policyExit ?? 0}";;
+  "ci --ignore-scripts") exit 0;;
+  "audit signatures") exit "${options.signatureExit ?? 0}";;
+  "audit --omit=dev") cat audit.json; exit "${options.npmExit ?? 0}";;
+esac
+exit 99
+`
+    );
+    writeExecutable(
+      join(fakeBin, "node"),
+      `#!/usr/bin/env bash
+set -eu
+if [[ "$1" == "scripts/check-supply-chain-pins.mjs" ]]; then
+  [[ "\${GITHUB_RELEASE_TOKEN:-}" == "test-only-token" ]] || exit 99
+  ${options.pinReportMissing ? ":" : "printf 'Pin report.\\n' >supply-chain-report.md"}
+  exit "${options.pinExit ?? 0}"
+fi
+[[ -z "\${GITHUB_RELEASE_TOKEN:-}" ]] || exit 99
+exec ${JSON.stringify(process.execPath)} "$@"
+`
+    );
+    const workflow = readFileSync(join(ROOT, ".github/workflows/supply-chain-maintenance.yml"), "utf8");
+    const block = workflow.slice(
+      workflow.indexOf("      - name: Run dependency, signature, advisory, and pin checks"),
+      workflow.indexOf("      - name: Upload the maintenance report")
+    );
+    const script = block.match(/ {8}run: \|\n([\s\S]+)$/u)?.[1]?.replace(/^ {10}/gmu, "");
+    if (!script) throw new Error("Missing npm monitor run block.");
+    const result = spawnSync("bash", ["-c", script], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GITHUB_RELEASE_TOKEN: "test-only-token",
+        PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+        GITHUB_OUTPUT: join(directory, "output")
+      }
+    });
+    return {
+      result,
+      output: readFileSync(join(directory, "output"), "utf8"),
+      report: readFileSync(join(directory, "supply-chain-report.md"), "utf8")
+    };
+  }
+
+  it("treats npm high advisory findings as completed, independently of pin drift", () => {
+    const { result, output, report } = runMonitor({ npmExit: 1, high: true, pinExit: 2 });
+    expect(result.status).toBe(0);
+    expect(output).toContain("status=drift");
+    expect(output).toContain("advisory-status=findings");
+    expect(report).toContain("sample");
+  });
+
+  it.each([
+    { npmExit: 1, auditError: true },
+    { npmExit: 1 },
+    { signatureExit: 1 },
+    { policyExit: 1 },
+    { pinExit: 1 },
+    { pinReportMissing: true }
+  ])("preserves an error when integrity, reporting, or command execution fails", (options) => {
+    const { result, output } = runMonitor(options);
+    expect(result.status).toBe(0);
+    expect(output).toContain("status=error");
+    // The following workflow step deliberately exits 1 for this status.
+    expect(readFileSync(join(ROOT, ".github/workflows/supply-chain-maintenance.yml"), "utf8")).toContain(
+      "if: steps.monitor.outputs.status == 'error'"
+    );
+  });
+});
+
+describe("supply-chain maintenance issue lifecycle", () => {
+  it("closes an existing issue only after clean pins and complete clean npm and image scans", () => {
+    const { result, calls, summary } = maintainSupplyChainIssue("clean", "success", "success", "clean");
+
+    expect(result.status).toBe(0);
+    expect(calls.filter((call) => call.args[1] === "close")).toHaveLength(1);
+    expect(calls.some((call) => call.args[1] === "edit" || call.args[1] === "create")).toBe(false);
+    expect(summary).toContain("Scan report.");
+  });
+
+  it.each([
+    ["clean", "findings", "clean"],
+    ["clean", "clean", "findings"],
+    ["drift", "clean", "clean"],
+    ["drift", "findings", "findings"]
+  ])("successfully reports drift/findings without closing the issue", (monitor, advisory, findings) => {
+    const { result, calls, summary } = maintainSupplyChainIssue(monitor, "success", "success", findings, {
+      advisoryStatus: advisory
+    });
     expect(result.status).toBe(0);
     expect(calls.some((call) => call.args[1] === "close")).toBe(false);
     const update = calls.find((call) => call.args[1] === "edit");
     expect(update?.args).toContain("123");
     expect(update?.body).toContain("Pin report.");
+    expect(update?.body).toContain("Scan report.");
     expect(update?.body).toContain("## Workflow results");
+    expect(update?.body).toContain("A successful monitoring run");
     expect(update?.body).toContain("https://github.com/JSB2010/safe-online-exam/actions/runs/42");
-    expect(update?.body).toContain("Source updates do not replace the published image.");
+    expect(summary).toContain("Release security gates remain unchanged.");
   });
 
-  it("keeps an issue open when the report cannot be downloaded despite successful jobs", () => {
-    const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "success", {
-      reportAvailable: false
-    });
+  it.each([
+    ["clean", "success", "failure", "", "clean"],
+    ["clean", "success", "success", "", "clean"],
+    ["clean", "success", "cancelled", "", "clean"],
+    ["clean", "success", "skipped", "", "clean"],
+    ["clean", "failure", "success", "clean", "clean"],
+    ["", "failure", "success", "clean", "clean"],
+    ["error", "failure", "success", "clean", "error"],
+    ["clean", "success", "success", "clean", ""]
+  ])(
+    "keeps the issue open and fails on unsuccessful or incomplete execution",
+    (monitor, audit, image, findings, advisory) => {
+      const { result, calls } = maintainSupplyChainIssue(monitor, audit, image, findings, { advisoryStatus: advisory });
+      expect(result.status).toBe(1);
+      expect(calls.some((call) => call.args[1] === "close")).toBe(false);
+      expect(calls.find((call) => call.args[1] === "edit")?.body).toContain("## Workflow results");
+    }
+  );
 
+  it.each([{ reportAvailable: false }, { imageReportAvailable: false }])(
+    "fails when a report cannot be downloaded despite successful jobs",
+    (options) => {
+      const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "clean", options);
+      expect(result.status).toBe(1);
+      expect(calls.some((call) => call.args[1] === "close")).toBe(false);
+      expect(calls.find((call) => call.args[1] === "edit")?.body).toContain("report is unavailable");
+    }
+  );
+
+  it("creates an issue for findings and fails if GitHub cannot record it", () => {
+    const options = { issueNumber: "" };
+    const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "findings", options);
     expect(result.status).toBe(0);
-    expect(calls.some((call) => call.args[1] === "close")).toBe(false);
-    expect(calls.find((call) => call.args[1] === "edit")?.body).toContain("dependency monitor report is unavailable");
-  });
-
-  it("creates an issue for image findings even when there is no pin drift or existing issue", () => {
-    const { result, calls } = maintainSupplyChainIssue("clean", "success", "success", "failure", { issueNumber: "" });
-
-    expect(result.status).toBe(0);
-    expect(calls.some((call) => call.args[1] === "close")).toBe(false);
     expect(calls.find((call) => call.args[1] === "create")?.body).toContain(
-      "All HIGH/CRITICAL findings check: `failure`"
+      "Published-image HIGH/CRITICAL findings: `findings`"
     );
+    expect(
+      maintainSupplyChainIssue("clean", "success", "success", "findings", {
+        ...options,
+        ghFailure: true
+      }).result.status
+    ).toBe(1);
   });
 
-  it("waits for both jobs and uses the scan's original outcome while retaining the fixable-finding gate", () => {
+  it("uses validated scan results, preserves the scanners, and leaves release gates blocking", () => {
     const workflow = readFileSync(join(ROOT, ".github/workflows/supply-chain-maintenance.yml"), "utf8");
     const issueJob = workflow.slice(workflow.indexOf("  maintenance-issue:"));
     const imageJob = workflow.slice(workflow.indexOf("  image-scan:"), workflow.indexOf("  maintenance-issue:"));
-    const fixableGate = imageJob.slice(imageJob.indexOf("      - name: Reject fixable high or critical findings"));
+    const release = readFileSync(join(ROOT, ".github/workflows/publish-release-image.yml"), "utf8");
+    const fixableGate = release.slice(
+      release.indexOf("      - name: Reject fixable high or critical findings"),
+      release.indexOf("      - name: Smoke the exact staged image")
+    );
 
     expect(issueJob).toContain("needs: [audit, image-scan]");
     expect(issueJob).toContain("if: always()");
-    expect(issueJob).not.toContain("if: always() && needs.audit.outputs.status != ''");
     expect(issueJob).toContain("IMAGE_SCAN_RESULT: ${{ needs.image-scan.result }}");
-    expect(issueJob).toContain("IMAGE_SCAN_FINDINGS_RESULT: ${{ needs.image-scan.outputs.findings-result }}");
-    expect(imageJob).toContain("findings-result: ${{ steps.findings.outcome }}");
-    expect(imageJob).not.toContain("steps.findings.conclusion");
-    expect(imageJob).toContain("id: findings\n        continue-on-error: true");
+    expect(issueJob).toContain("IMAGE_FINDINGS_STATUS: ${{ needs.image-scan.outputs.findings-status }}");
+    expect(imageJob).toContain("findings-status: ${{ steps.findings.outputs.status }}");
+    expect(imageJob).toContain("format: json");
+    expect(imageJob).toContain('exit-code: "0"');
     expect(imageJob).toContain("ignore-unfixed: false");
+    expect(imageJob).toContain("severity: HIGH,CRITICAL");
+    expect(imageJob).not.toContain("continue-on-error");
+    expect(imageJob).toContain("path: image-findings.md");
+    expect(imageJob).not.toContain("path: image-scan.json");
     expect(fixableGate).toContain('exit-code: "1"');
     expect(fixableGate).toContain("ignore-unfixed: true");
     expect(fixableGate).not.toContain("continue-on-error");
