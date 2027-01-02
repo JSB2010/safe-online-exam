@@ -67,7 +67,7 @@
     "express": "5.3.0",
     "express-session": "1.19.0",
     "jose": "6.3.1",
-    "lucide-react": "1.95.0",
+    "lucide-react": "1.96.0",
     "pg": "8.23.1",
     "plist": "5.2.2",
     "react": "19.3.1",
