@@ -418,6 +418,8 @@ describe("CanvasApiService", () => {
   });
 
   it("uses learner-scoped Canvas visibility without persisting it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       jsonResponse([
         {
